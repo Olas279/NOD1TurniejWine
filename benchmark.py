@@ -1,5 +1,6 @@
 """
 Turniej klasyfikatorów — zbiór Wine (WERSJA STARTOWA)
+Aleksander Kuś nr studenta: 66193
 """
 import argparse
 import json
@@ -155,6 +156,87 @@ def build_registry():
     return R
 
 
+# 4. Metryki i zagnieżdżona CV
+
+def metrics(y_true, y_pred):
+    return dict(
+        accuracy = accuracy_score(y_true,y_pred),
+        precision_macro = precision_score(y_true,y_pred,average="macro",zero_division=0),
+        recall_macro = recall_score(y_true,y_pred,average="macro",zero_division=0),
+        f1_macro = f1_score(y_true,y_pred,average="macro",zero_division=0)
+    )
+
+def outer_splits(X_dev, Y_dev):
+    cv = RepeatedStratifiedKFold(
+        n_splits=OUTER_SPLITS, n_repeats=OUTER_REPEATS, random_state=OUTER_SEED)
+    return cv.split(X_dev, Y_dev)
+
+def run_nested_cv(cfg, X_dev, y_dev, dev_ids, splits, jobs):
+    fold_rows, pred_rows = [], []
+    inner = StratifiedKFold(n_splits=INNER_SPLITS, shuffle=True, random_state=INNER_SEED)
+    for k, (tr, va) in enumerate(splits):
+        Xtr, ytr, Xva, yva = X_dev.iloc[tr], y_dev.iloc[tr], X_dev.iloc[va], y_dev.iloc[va]
+    
+         # model bazowy (bez strojenia) — te same foldy
+        base = clone(cfg["pipe"]).fit(Xtr, ytr)
+        base_val = metrics(yva, base.predict(Xva))
+    
+        # model strojony
+        gs = GridSearchCV(clone(cfg["pipe"]), cfg["grid"] or [{}], scoring=SCORING,
+                            cv=inner, n_jobs=jobs, refit=True)
+        t0 = time.perf_counter()
+        gs.fit(Xtr, ytr)
+        fit_s = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        yhat = gs.predict(Xva)
+        pred_s = time.perf_counter() - t0
+    
+        val = metrics(yva, yhat)
+        train_f1 = f1_score(ytr, gs.predict(Xtr), average="macro")
+        fold_rows.append(dict(
+            config=cfg["name"], estimator=cfg["estimator"], fold=k,
+            repeat=k // OUTER_SPLITS, n_train=len(tr), n_val=len(va),
+            **val, train_f1_macro=train_f1,
+            base_f1_macro=base_val["f1_macro"], base_accuracy=base_val["accuracy"],
+            best_params=json.dumps(gs.best_params_, default=str),
+            n_candidates=cfg["n_candidates"], fit_time_s=fit_s, predict_time_s=pred_s,
+            ))
+        for sid, t, p in zip(dev_ids[va], yva, yhat):
+            pred_rows.append(dict(config=cfg["name"], set="oof", fold=k,
+                                   sample_id=int(sid), y_true=int(t), y_pred=int(p)))
+    return fold_rows, pred_rows
+
+def make_ranking(folds):
+    g = folds.groupby("config")
+    rk = g[["accuracy", "precision_macro", "recall_macro", "f1_macro",
+            "train_f1_macro", "base_f1_macro"]].mean()
+    rk["f1_sd_pp"] = g["f1_macro"].std(ddof=1) * 100
+    rk = rk.reset_index()
+    rk = rk.sort_values(["f1_macro", "accuracy", "config"], ascending=[False, False, True]).reset_index(drop=True)
+    rk.insert(0, "rank", np.arange(1, len(rk) + 1))
+    return rk
+
+# 5. Main
+
+def main():
+    ap = argparse.ArgumentParser(description="Turniej klasyfikatorów — zbiór Wine")
+    ap.add_argument("--out", default="results")
+    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--smoke", action="store_true", help="uruchomienie testowe (mniej foldów, mniej konfiguracji)")
+    args = ap.parse_args()
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    X, y, class_names = load_data()
+    dev_idx, test_idx = make_split(X, y)
+    X_dev, y_dev = X.iloc[dev_idx], y.iloc[dev_idx]
 
 
+    # Kontrola zgodności
+
+    assert len(X_dev) == 142 and len(test_idx) == 36
+    assert np.bincount(y_dev).tolist([47, 57, 38])
+    assert np.bincount(y.iloc[test_idx]).tolist([12, 15, 9])
+
+    stats = data_stats(X, y, dev_idx, test_idx, out)
 
